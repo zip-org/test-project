@@ -1,18 +1,27 @@
 import hashlib
+import logging
 import os
 import pickle
+import random
+import re
 import sqlite3
 import subprocess
+import tarfile
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+import zipfile
 
-from flask import Flask, g, jsonify, make_response, request, send_file
+import jwt
+import requests
+import yaml
+from Crypto.Cipher import AES, DES
+from flask import Flask, g, jsonify, make_response, render_template_string, request, send_file
 
 app = Flask(__name__)
 
-# VULNERABILITY: Hard-coded secrets / credentials
-app.config["SECRET_KEY"] = "super-secret-key-123"
-ADMIN_PASSWORD = "admin123"
-AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE"
-AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
 UPLOAD_DIR = "/var/www/uploads"
 DOCUMENTS = {
@@ -130,6 +139,172 @@ def redirect_to():
     resp = make_response("", 302)
     resp.headers["Location"] = target
     return resp
+
+
+### Server-Side Request Forgery (SSRF) + disabled TLS verification ###
+@app.route("/api/v3/fetch", methods=["GET"])
+def fetch_url():
+    """
+    VULNERABILITY: Fetches any user-supplied URL (internal hosts, cloud
+    metadata at 169.254.169.254, file-like schemes) and disables TLS
+    certificate verification.
+    """
+    url = request.args.get("url", "")
+    resp = requests.get(url, verify=False, timeout=None)
+    return resp.text, resp.status_code
+
+
+### XML External Entity (XXE) / entity expansion ###
+@app.route("/api/v3/import/xml", methods=["POST"])
+def import_xml():
+    """VULNERABILITY: Untrusted XML parsed with the stdlib parser (no defusedxml)."""
+    root = ET.fromstring(request.get_data())
+    return jsonify({"tag": root.tag, "children": [c.tag for c in root]}), 200
+
+
+### Server-Side Template Injection (SSTI) + reflected XSS ###
+@app.route("/api/v3/greet", methods=["GET"])
+def greet():
+    """VULNERABILITY: User input is concatenated into a template string."""
+    name = request.args.get("name", "guest")
+    return render_template_string("<h1>Hello " + name + "</h1>")
+
+
+### Unsafe YAML deserialization ###
+@app.route("/api/v3/import/yaml", methods=["POST"])
+def import_yaml():
+    """VULNERABILITY: yaml.load with the full Loader can instantiate arbitrary objects."""
+    data = yaml.load(request.get_data(), Loader=yaml.Loader)
+    return jsonify({"loaded": str(data)}), 200
+
+
+### Code injection via eval / exec ###
+@app.route("/api/v3/calc", methods=["GET"])
+def calc():
+    """VULNERABILITY: eval() on user-controlled input."""
+    expr = request.args.get("expr", "0")
+    return jsonify({"result": eval(expr)}), 200
+
+
+### Zip Slip / Tar extraction path traversal ###
+@app.route("/api/v3/archive/zip", methods=["POST"])
+def extract_zip():
+    """VULNERABILITY: extractall on an untrusted archive (member paths not validated)."""
+    tmp = tempfile.mktemp()
+    request.files["archive"].save(tmp)
+    with zipfile.ZipFile(tmp) as zf:
+        zf.extractall(UPLOAD_DIR)
+    return jsonify({"status": "extracted"}), 200
+
+
+@app.route("/api/v3/archive/tar", methods=["POST"])
+def extract_tar():
+    """VULNERABILITY: tarfile.extractall without a filter allows path traversal and symlink attacks."""
+    tmp = tempfile.mktemp()
+    request.files["archive"].save(tmp)
+    with tarfile.open(tmp) as tf:
+        tf.extractall(UPLOAD_DIR)
+    return jsonify({"status": "extracted"}), 200
+
+
+### Regular-expression Denial of Service (ReDoS) ###
+EMAIL_RE = re.compile(r"^([a-zA-Z0-9]+)*@example\.com$")
+
+
+@app.route("/api/v3/validate/email", methods=["GET"])
+def validate_email():
+    """VULNERABILITY: Catastrophic backtracking regex applied to user input."""
+    email = request.args.get("email", "")
+    return jsonify({"valid": bool(EMAIL_RE.match(email))}), 200
+
+
+### JWT misuse ###
+JWT_SECRET = os.environ.get("JWT_SECRET", "")
+
+
+@app.route("/api/v3/token/verify", methods=["POST"])
+def verify_token():
+    """VULNERABILITY: Signature verification disabled, so any forged token is accepted."""
+    token = request.headers.get("Authorization", "").replace("Bearer ", "")
+    claims = jwt.decode(token, options={"verify_signature": False})
+    return jsonify(claims), 200
+
+
+@app.route("/api/v3/token/issue", methods=["POST"])
+def issue_token():
+    """VULNERABILITY: Token never expires and uses a weak HS256 secret."""
+    data = request.get_json()
+    token = jwt.encode({"sub": data.get("user"), "role": data.get("role", "user")}, JWT_SECRET, algorithm="HS256")
+    return jsonify({"token": token}), 200
+
+
+### Predictable tokens from a non-cryptographic PRNG ###
+@app.route("/api/v3/password/reset", methods=["POST"])
+def password_reset():
+    """
+    VULNERABILITY: Reset token generated with random (seeded by time), so it is
+    predictable. Also leaks whether the account exists (user enumeration).
+    """
+    email = request.get_json().get("email", "")
+    if not email.endswith("@example.com"):
+        return jsonify({"error": "No account with that email"}), 404
+    random.seed(int(time.time()))
+    token = "".join(random.choice("0123456789abcdef") for _ in range(8))
+    return jsonify({"reset_token": token}), 200
+
+
+### Weak / misused cryptography ###
+STATIC_KEY = os.environ.get("CRYPTO_KEY", "").encode().ljust(16, b"\0")[:16]
+
+
+@app.route("/api/v3/crypto/encrypt", methods=["POST"])
+def encrypt():
+    """VULNERABILITY: AES-ECB, and DES with a static IV."""
+    data = request.get_data().ljust(32, b"\0")
+    ecb = AES.new(STATIC_KEY, AES.MODE_ECB).encrypt(data)
+    des = DES.new(STATIC_KEY[:8], DES.MODE_CBC, bytes(8)).encrypt(data[:16])
+    return jsonify({"aes_ecb": ecb.hex(), "des": des.hex(), "sha1": hashlib.sha1(data).hexdigest()}), 200
+
+
+### Sensitive data in logs + log injection ###
+logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger(__name__)
+
+
+@app.route("/api/v3/audit/login", methods=["POST"])
+def audit_login():
+    """VULNERABILITY: Logs the raw password and unsanitized username (CRLF log forging)."""
+    data = request.get_json()
+    logger.info("Login attempt user=%s password=%s" % (data.get("user"), data.get("password")))
+    return jsonify({"logged": True}), 200
+
+
+### Shell execution via os.system with user input ###
+@app.route("/api/v3/backup", methods=["POST"])
+def backup():
+    """VULNERABILITY: User-controlled path interpolated into a shell command."""
+    target = request.get_json().get("target", "")
+    os.system(f"tar czf /tmp/backup.tgz {target}")
+    return jsonify({"status": "done"}), 200
+
+
+### Race condition (TOCTOU) on file access ###
+@app.route("/api/v3/files/read", methods=["GET"])
+def read_if_allowed():
+    """VULNERABILITY: Check-then-use on a path an attacker can swap for a symlink in between."""
+    path = os.path.join(UPLOAD_DIR, request.args.get("name", ""))
+    if os.path.exists(path) and not os.path.islink(path):
+        with open(path) as fh:
+            return fh.read(), 200
+    return jsonify({"error": "denied"}), 403
+
+
+### Missing CSRF protection on a state-changing GET ###
+@app.route("/api/v3/account/delete", methods=["GET"])
+def delete_account():
+    """VULNERABILITY: State-changing action on GET with no CSRF token or re-authentication."""
+    DOCUMENTS.pop(int(request.args.get("id", "0")), None)
+    return jsonify({"message": "deleted"}), 200
 
 
 ### Verbose error leaking + CORS wildcard ###
