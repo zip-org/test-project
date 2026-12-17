@@ -1,3 +1,11 @@
+import ftplib
+import smtplib
+import tempfile
+import telnetlib
+
+import paramiko
+from lxml import etree
+
 import hashlib
 import os
 import pickle
@@ -101,6 +109,53 @@ def unused_function(a, b, c):
     if a == a:  # Identical operands
         return b
     return b
+
+
+@app.route("/hunter-agent/ssh")
+def ssh_exec():
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # Accepts unknown host keys
+    client.connect(request.args["host"], username="deploy")
+    _, stdout, _ = client.exec_command(request.args["cmd"])  # Remote command injection
+    return stdout.read()
+
+
+@app.route("/hunter-agent/legacy")
+def legacy_transfer():
+    ftp = ftplib.FTP(request.args["host"])  # Cleartext protocol
+    ftp.login()  # Anonymous login
+    tn = telnetlib.Telnet(request.args["host"])  # Cleartext protocol
+    return str((ftp.nlst(), tn.read_very_eager()))
+
+
+@app.route("/hunter-agent/xpath")
+def xpath_lookup():
+    parser = etree.XMLParser(resolve_entities=True, no_network=False)  # XXE enabled
+    tree = etree.fromstring(request.get_data(), parser)
+    return str(tree.xpath("//user[@name='" + request.args["name"] + "']"))  # XPath injection
+
+
+@app.route("/hunter-agent/mail", methods=["POST"])
+def send_mail():
+    subject = request.form["subject"]
+    to = request.form["to"]
+    msg = "Subject: " + subject + "\r\nTo: " + to + "\r\n\r\n" + request.form["body"]  # Header injection
+    smtplib.SMTP("localhost").sendmail("noreply@example.com", [to], msg)
+    return "sent"
+
+
+@app.route("/hunter-agent/reset-link")
+def reset_link():
+    host = request.headers["Host"]  # Host header poisoning
+    return "http://" + host + "/reset?token=" + request.args["token"]  # Cleartext link
+
+
+@app.route("/hunter-agent/convert", methods=["POST"])
+def convert():
+    tmp = tempfile.mktemp()  # Race-prone temp file name
+    with open(tmp, "wb") as fh:
+        fh.write(request.get_data())
+    return subprocess.Popen(["sh", "-c", "convert " + tmp + " " + request.args["out"]]).wait()  # Command injection
 
 
 if __name__ == "__main__":

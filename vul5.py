@@ -1,3 +1,8 @@
+import sqlite3
+import traceback
+
+import jsonpickle
+
 import logging
 import os
 import pickle
@@ -107,6 +112,67 @@ def delete_invoice():
     logger.warning("Deleting invoice " + invoice_id + " requested by " + request.headers.get("Authorization", ""))
     INVOICES_DB.pop(invoice_id, None)
     return jsonify({"message": "deleted"}), 200
+
+
+### VULNERABLE ROUTE (SQL Injection via f-string) ###
+@app.route("/api/v1/invoice/status", methods=["POST"])
+def set_status():
+    """VULNERABILITY: Both fields are formatted directly into an UPDATE statement."""
+    data = request.get_json()
+    conn = sqlite3.connect("invoices.db")
+    conn.execute(f"UPDATE invoices SET status = '{data['status']}' WHERE id = {data['id']}")
+    conn.commit()
+    return jsonify({"message": "updated"}), 200
+
+
+### VULNERABLE ROUTE (Format String Injection) ###
+@app.route("/api/v1/invoice/<invoice_id>/render", methods=["GET"])
+def render_invoice(invoice_id):
+    """VULNERABILITY: User-supplied format string can walk attributes of the objects passed in."""
+    template = request.args.get("template", "{invoice[amount]}")
+    return template.format(invoice=INVOICES_DB.get(invoice_id, {}), app=app), 200
+
+
+### VULNERABLE ROUTE (Code Injection via eval) ###
+@app.route("/api/v1/invoice/filter", methods=["GET"])
+def filter_invoices():
+    """VULNERABILITY: User-supplied expression is evaluated as Python code."""
+    predicate = eval("lambda inv: " + request.args.get("where", "True"))
+    return jsonify([i for i in INVOICES_DB.values() if predicate(i)]), 200
+
+
+### VULNERABLE ROUTE (Client-controlled role) ###
+@app.route("/api/v1/invoice/all", methods=["GET"])
+def all_invoices():
+    """VULNERABILITY: Authorization depends on a role cookie that the client can set."""
+    if request.cookies.get("role") == "admin":
+        return jsonify(INVOICES_DB), 200
+    return jsonify({"error": "forbidden"}), 403
+
+
+### VULNERABLE ROUTE (Unsafe deserialization via jsonpickle) ###
+@app.route("/api/v1/invoice/import-json", methods=["POST"])
+def import_json():
+    """VULNERABILITY: jsonpickle.decode can instantiate arbitrary classes."""
+    return jsonify({"imported": str(jsonpickle.decode(request.get_data(as_text=True)))}), 200
+
+
+### VULNERABLE ROUTE (Weak upload validation) ###
+@app.route("/api/v1/invoice/attachment", methods=["POST"])
+def upload_attachment():
+    """VULNERABILITY: Only the client-supplied Content-Type is checked; filename is trusted."""
+    f = request.files["file"]
+    if f.content_type not in ("application/pdf", "image/png"):
+        return jsonify({"error": "unsupported type"}), 415
+    f.save(os.path.join("/srv/attachments", f.filename))
+    return jsonify({"saved": f.filename}), 201
+
+
+### Information disclosure ###
+@app.errorhandler(Exception)
+def handle_error(exc):
+    """VULNERABILITY: Full stack trace returned to the client."""
+    return jsonify({"error": str(exc), "trace": traceback.format_exc()}), 500
 
 
 if __name__ == "__main__":

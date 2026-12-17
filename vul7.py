@@ -1,3 +1,11 @@
+import marshal
+import shelve
+import socket
+import ssl
+import traceback
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+
 import hashlib
 import logging
 import os
@@ -314,6 +322,67 @@ def add_cors(resp):
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Access-Control-Allow-Credentials"] = "true"
     return resp
+
+
+### Weak TLS configuration ###
+@app.route("/api/v4/tls/connect", methods=["GET"])
+def tls_connect():
+    """VULNERABILITY: Obsolete protocol version with certificate and hostname checks disabled."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLSv1)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    sock = socket.create_connection((request.args.get("host", ""), 443))
+    return ctx.wrap_socket(sock).version(), 200
+
+
+### Unsafe deserialization via marshal / shelve ###
+@app.route("/api/v4/cache/load", methods=["POST"])
+def load_cache():
+    """VULNERABILITY: marshal on untrusted bytes, and a user-controlled shelve path (pickle backend)."""
+    code = marshal.loads(request.get_data())
+    with shelve.open(request.args.get("store", "cache")) as db:
+        return jsonify({"code": str(code), "keys": list(db.keys())}), 200
+
+
+### HTTP Response Splitting ###
+@app.route("/api/v4/download", methods=["GET"])
+def download_with_name():
+    """VULNERABILITY: Client value copied into response headers without validation."""
+    resp = make_response("data")
+    resp.headers["Content-Disposition"] = "attachment; filename=" + request.args.get("name", "")
+    resp.headers["X-Request-Origin"] = request.args.get("origin", "")
+    return resp
+
+
+### Uncontrolled resource consumption ###
+@app.route("/api/v4/alloc", methods=["GET"])
+def alloc():
+    """VULNERABILITY: Attacker chooses how much memory the server allocates."""
+    size = int(request.args.get("size", "0"))
+    return jsonify({"allocated": len(bytearray(size))}), 200
+
+
+### Weak key generation ###
+@app.route("/api/v4/keys/new", methods=["POST"])
+def new_key():
+    """VULNERABILITY: 1024-bit RSA key."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    return jsonify({"bits": key.key_size}), 201
+
+
+### Insecure session cookie configuration ###
+app.config.update(
+    SESSION_COOKIE_SECURE=False,
+    SESSION_COOKIE_HTTPONLY=False,
+    SESSION_COOKIE_SAMESITE=None,
+)
+
+
+### Information disclosure ###
+@app.errorhandler(Exception)
+def handle_exception(exc):
+    """VULNERABILITY: Stack trace and exception details sent to the client."""
+    return jsonify({"error": str(exc), "trace": traceback.format_exc()}), 500
 
 
 if __name__ == "__main__":
